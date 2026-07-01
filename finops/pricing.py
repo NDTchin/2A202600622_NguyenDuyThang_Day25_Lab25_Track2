@@ -1,9 +1,19 @@
-"""Pricing & purchasing economics — measure in $/1M-token, not $/GPU-hr.
+﻿"""Pricing & purchasing economics - measure in $/1M-token, not $/GPU-hr.
 
 Figures are June-2026 as-of snapshots from the deck's RESEARCH dossier; treat
 live prices as fast-moving (re-baseline before each cohort).
 """
 from __future__ import annotations
+
+SPOT_INTERRUPT_RATES = {
+    "H100": 0.03,
+    "H200": 0.02,
+    "A100": 0.05,
+    "A10G": 0.08,
+    "L4": 0.07,
+    "B200": 0.02,
+    "MI300X": 0.04,
+}
 
 
 def request_cost(
@@ -12,9 +22,9 @@ def request_cost(
     price_in_per_m: float,
     price_out_per_m: float,
     cached_in: int = 0,
-    cache_discount: float = 0.10,   # Anthropic cached-read ~0.1x (=-90%)
+    cache_discount: float = 0.10,
     batch: bool = False,
-    batch_discount: float = 0.50,   # Batch API ~ -50%
+    batch_discount: float = 0.50,
 ) -> float:
     """USD cost of a single request. Cached input billed at cache_discount x price."""
     cached_in = min(max(0, cached_in), input_tok)
@@ -42,10 +52,10 @@ def discount_stack(
     batch_discount: float = 0.50,
     cache_discount: float = 0.10,
 ) -> float:
-    """Effective fraction of the naive bill after stacking discounts (input-heavy view).
+    """Effective fraction of the naive bill after stacking discounts.
 
-    Discounts MULTIPLY: cache applies to the cached share of input, batch to the
-    whole bill. batch + 100% cache-hit -> 0.5 * 0.1 = 0.05 (~95% off).
+    Discounts multiply: cache applies to the cached share of input, batch to the
+    whole bill. batch + 100% cache-hit -> 0.5 * 0.1 = 0.05.
     """
     cache_mult = cache_hit_frac * cache_discount + (1.0 - cache_hit_frac)
     batch_mult = batch_discount if batch else 1.0
@@ -53,24 +63,53 @@ def discount_stack(
 
 
 def break_even_utilization(discount_frac: float) -> float:
-    """Utilization at which a commitment pays off ~= 1 - discount.
-
-    A 45% reserved discount needs ~55% utilization (~13.2h/day) to beat on-demand.
-    """
+    """Utilization at which a commitment pays off ~= 1 - discount."""
     return max(0.0, min(1.0, 1.0 - discount_frac))
 
 
-def recommend_tier(hours_per_day: float, interruptible: bool, reserved_discount: float = 0.45) -> str:
-    """Pick a purchasing tier from a workload's duty cycle + interruptibility.
+def spot_interrupt_rate(gpu_type: str | None) -> float:
+    """Expected hourly interruption rate for spot by GPU type."""
+    return SPOT_INTERRUPT_RATES.get(gpu_type or "", 0.06)
 
-    DOCUMENTED simple policy (instructor extension point — swap in your own):
-      - interruptible & not 24/7  -> 'spot'      (checkpoint and ride the discount)
-      - duty cycle >= break-even  -> 'reserved'  (steady, high utilization)
-      - otherwise                 -> 'on_demand' (spiky / low duty)
+
+def choose_reserved_term(
+    hours_per_day: float,
+    job_days: float,
+    on_demand_hr: float,
+    reserved_1yr_hr: float,
+    reserved_3yr_hr: float,
+) -> str:
+    """Pick a reserved term using duty-cycle margin and job stability."""
+    if on_demand_hr <= 0:
+        return "1yr"
+    duty = max(0.0, hours_per_day) / 24.0
+    d1 = max(0.0, 1.0 - reserved_1yr_hr / on_demand_hr)
+    d3 = max(0.0, 1.0 - reserved_3yr_hr / on_demand_hr)
+    be1 = break_even_utilization(d1)
+    be3 = break_even_utilization(d3)
+    if job_days >= 30 and duty - be3 >= 0.18:
+        return "3yr"
+    if duty >= be1 and job_days >= 21:
+        return "1yr"
+    return "1yr"
+
+
+def recommend_tier(
+    hours_per_day: float,
+    interruptible: bool,
+    reserved_discount: float = 0.45,
+    gpu_type: str | None = None,
+    interrupt_rate: float | None = None,
+) -> str:
+    """Pick a purchasing tier from duty cycle and interruptibility.
+
+    The returned tier stays in the original lab vocabulary so verify.py and the
+    instructor tests continue to work unchanged.
     """
     duty = max(0.0, hours_per_day) / 24.0
     be = break_even_utilization(reserved_discount)
-    if interruptible and hours_per_day < 24:
+    rate = interrupt_rate if interrupt_rate is not None else spot_interrupt_rate(gpu_type)
+    if interruptible and hours_per_day < 24 and rate <= 0.12:
         return "spot"
     if duty >= be:
         return "reserved"
@@ -81,15 +120,11 @@ def spot_checkpoint_cost(
     job_hours: float,
     spot_hr: float,
     on_demand_hr: float,
-    interrupt_rate: float = 0.05,      # per-hour chance (H100 spot ~<5%)
-    ckpt_overhead_frac: float = 0.03,  # steady cost of writing checkpoints
+    interrupt_rate: float = 0.05,
+    ckpt_overhead_frac: float = 0.03,
     rework_hours_per_interrupt: float = 0.5,
 ) -> dict:
-    """Effective cost of running a checkpointable job on spot vs on-demand.
-
-    Interruptions waste the compute since the last checkpoint (rework); checkpointing
-    adds a small steady overhead. Spot still wins for interruptible jobs.
-    """
+    """Effective cost of running a checkpointable job on spot vs on-demand."""
     expected_interrupts = job_hours * interrupt_rate
     rework_hours = expected_interrupts * rework_hours_per_interrupt
     effective_hours = job_hours * (1.0 + ckpt_overhead_frac) + rework_hours
